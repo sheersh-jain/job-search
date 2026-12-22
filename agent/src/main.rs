@@ -1,0 +1,801 @@
+//! Job Agent (Rust)
+//! 1. Groq web search across LinkedIn, Naukri, Indeed, Foundit, Instahyre, Glassdoor, Hirist and company sites
+//! 2. Free Remotive remote jobs
+//! 3. Merge with the previous run (from your live GitHub Pages site), drop dead links and old jobs
+//! 4. Score new jobs against your profile (keywords + Groq AI)
+//! 5. Write cover letters for the best new jobs
+//! 6. Save site/jobs.json for the dashboard
+
+use anyhow::{anyhow, Result};
+use chrono::{Datelike, Duration, Timelike, Utc};
+use chrono_tz::Asia::Kolkata;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::sync::Mutex;
+use std::hash::{Hash, Hasher};
+use std::time::Duration as StdDuration;
+
+// ---------------- Data ----------------
+
+#[derive(Deserialize)]
+struct Profile {
+    name: String,
+    email: String,
+    phone: String,
+    experience_years: u32,
+    summary: String,
+    searches: Vec<String>,
+    core_skills: Vec<String>,
+    ai_skills: Vec<String>,
+    good_titles: Vec<String>,
+    good_locations: Vec<String>,
+    domain_bonus: Vec<String>,
+    exclude: Vec<String>,
+    remotive_searches: Vec<String>,
+    remote_allowed_locations: Vec<String>,
+    keep_days: i64,
+    max_ai_scores_per_run: usize,
+    max_cover_letters_per_run: usize,
+    min_score_for_cover_letter: i64,
+    #[serde(default = "default_searches_per_run")]
+    searches_per_run: usize,
+}
+
+fn default_searches_per_run() -> usize {
+    2
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Job {
+    id: String,
+    title: String,
+    company: String,
+    location: String,
+    url: String,
+    source: String,
+    #[serde(default)]
+    posted: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    salary: String,
+    #[serde(default)]
+    score: i64,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    missing: Vec<String>,
+    #[serde(default)]
+    ai: bool,
+    #[serde(default)]
+    first_seen: String,
+    #[serde(default)]
+    last_seen: String,
+    #[serde(default)]
+    recruiter_email: String,
+    #[serde(default)]
+    cover_subject: String,
+    #[serde(default)]
+    cover_letter: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct RunLog {
+    at: String,
+    found: usize,
+    new: usize,
+    total: usize,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Db {
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    next_runs_ist: Vec<String>,
+    #[serde(default)]
+    ai_enabled: bool,
+    #[serde(default)]
+    jobs: Vec<Job>,
+    #[serde(default)]
+    runs: Vec<RunLog>,
+}
+
+// ---------------- Helpers ----------------
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn job_id(url: &str) -> String {
+    let norm = url.trim().trim_end_matches('/').to_lowercase();
+    let norm = norm.split('#').next().unwrap_or(&norm).to_string();
+    let mut h = DefaultHasher::new();
+    norm.hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
+fn source_from_url(url: &str) -> String {
+    let u = url.to_lowercase();
+    let map = [
+        ("linkedin.", "LinkedIn"),
+        ("naukri.", "Naukri"),
+        ("indeed.", "Indeed"),
+        ("foundit.", "Foundit"),
+        ("monster", "Foundit"),
+        ("instahyre.", "Instahyre"),
+        ("glassdoor.", "Glassdoor"),
+        ("hirist.", "Hirist"),
+        ("wellfound.", "Wellfound"),
+        ("cutshort.", "Cutshort"),
+        ("iimjobs.", "iimjobs"),
+        ("shine.", "Shine"),
+        ("timesjobs.", "TimesJobs"),
+        ("remotive.", "Remotive"),
+        ("greenhouse.io", "Company site"),
+        ("lever.co", "Company site"),
+        ("workday", "Company site"),
+    ];
+    for (k, v) in map {
+        if u.contains(k) {
+            return v.to_string();
+        }
+    }
+    "Company site".to_string()
+}
+
+fn strip_html(s: &str) -> String {
+    let re = Regex::new(r"<[^>]+>").unwrap();
+    let t = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    let t = re.replace_all(&t, " ");
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pull the first {...} JSON object out of a model reply (handles ```json fences and extra text)
+fn parse_json_loose(text: &str) -> Option<Value> {
+    let t = Regex::new(r"(?s)<think>.*?</think>").unwrap().replace_all(text, "").to_string();
+    let t = t.replace("```json", "").replace("```", "");
+    let start = t.find('{')?;
+    let end = t.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str(&t[start..=end]).ok()
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    if word.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+        Regex::new(&format!(r"\b{}\b", regex::escape(word)))
+            .map(|re| re.is_match(text))
+            .unwrap_or(false)
+    } else {
+        text.contains(word)
+    }
+}
+
+fn valid_email(e: &str) -> bool {
+    Regex::new(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+        .unwrap()
+        .is_match(e.trim())
+}
+
+fn find_email(text: &str) -> String {
+    Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+        .unwrap()
+        .find(text)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+// ---------------- Scoring ----------------
+
+fn keyword_score(p: &Profile, j: &mut Job) {
+    let text = format!("{} {} {}", j.title, j.summary, j.company).to_lowercase();
+    let title = j.title.to_lowercase();
+    let loc = j.location.to_lowercase();
+    let core: Vec<&String> = p.core_skills.iter().filter(|s| has_word(&text, s)).collect();
+    let ai: Vec<&String> = p.ai_skills.iter().filter(|s| has_word(&text, s)).collect();
+
+    let mut score: i64 = 0;
+    score += (core.len() as i64 * 6).min(30);
+    score += (ai.len() as i64 * 8).min(30);
+    if p.good_titles.iter().any(|t| title.contains(t.as_str())) {
+        score += 15;
+    }
+    if p.good_locations.iter().any(|l| loc.contains(l.as_str()) || text.contains(l.as_str())) {
+        score += 10;
+    }
+    if p.domain_bonus.iter().any(|d| has_word(&text, d)) {
+        score += 5;
+    }
+    if let Some(c) = Regex::new(r"(\d{1,2})\s*(?:\+|-|to)?\s*(?:\d{1,2})?\s*\+?\s*(?:years|yrs)")
+        .unwrap()
+        .captures(&text)
+    {
+        let min: u32 = c[1].parse().unwrap_or(0);
+        if (7..=p.experience_years).contains(&min) {
+            score += 10;
+        } else if min < 4 {
+            score -= 15;
+        }
+    }
+    if p.exclude.iter().any(|x| text.contains(x.as_str())) {
+        score -= 50;
+    }
+    let matched: Vec<String> = core.iter().chain(ai.iter()).map(|s| s.to_string()).collect();
+    j.score = score.clamp(0, 100);
+    j.reason = if matched.is_empty() {
+        "Few skill matches in the listing".into()
+    } else {
+        format!("Matches: {}", matched.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
+    };
+    j.missing = p
+        .core_skills
+        .iter()
+        .take(5)
+        .chain(p.ai_skills.iter().take(4))
+        .filter(|s| !matched.contains(s))
+        .take(4)
+        .cloned()
+        .collect();
+}
+
+// ---------------- Groq client ----------------
+
+struct Groq {
+    http: reqwest::Client,
+    key: String,
+    base: String,
+    /// Models with web search, tried in order (each has its own daily token limit)
+    search_models: Vec<String>,
+    /// Models for scoring and letters, tried in order
+    text_models: Vec<String>,
+    /// Models that hit their daily limit during this run – skipped from then on
+    exhausted: Mutex<HashSet<String>>,
+}
+
+/// Groq reply: the text plus the web pages its search tool looked at
+struct Reply {
+    text: String,
+    pages: Vec<(String, String, String)>, // (title, url, snippet)
+}
+
+/// Extra request fields that suit each model family
+fn model_extra(model: &str, effort: &str, max_tokens: u32) -> Value {
+    if model.starts_with("openai/gpt-oss") {
+        json!({ "reasoning_effort": effort, "max_completion_tokens": max_tokens })
+    } else if model.contains("qwen") {
+        json!({ "reasoning_format": "hidden", "max_completion_tokens": max_tokens })
+    } else {
+        json!({ "max_completion_tokens": max_tokens })
+    }
+}
+
+/// "Please try again in 1m2.5s" → seconds
+fn retry_after(msg: &str) -> u64 {
+    Regex::new(r"try again in (?:(\d+)m)?([\d.]+)s")
+        .unwrap()
+        .captures(msg)
+        .map(|c| {
+            let m: u64 = c.get(1).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            let sec: f64 = c[2].parse().unwrap_or(20.0);
+            m * 60 + sec.ceil() as u64
+        })
+        .unwrap_or(20)
+}
+
+impl Groq {
+    /// Models this key can use right now (so retired models never break the agent)
+    async fn available_models(&self) -> Vec<String> {
+        let res = self
+            .http
+            .get(format!("{}/models", self.base))
+            .bearer_auth(&self.key)
+            .timeout(StdDuration::from_secs(30))
+            .send()
+            .await;
+        let Ok(res) = res else { return vec![] };
+        let Ok(v) = res.json::<Value>().await else { return vec![] };
+        v["data"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    }
+
+    fn is_exhausted(&self, model: &str) -> bool {
+        self.exhausted.lock().unwrap().contains(model)
+    }
+
+    async fn chat(&self, model: &str, messages: Value, extra: Value) -> Result<Reply> {
+        if self.is_exhausted(model) {
+            return Err(anyhow!("{model} daily limit used up"));
+        }
+        let mut body = json!({ "model": model, "temperature": 0.2, "messages": messages });
+        if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        for attempt in 0..3 {
+            let res = self
+                .http
+                .post(format!("{}/chat/completions", self.base))
+                .bearer_auth(&self.key)
+                .json(&body)
+                .timeout(StdDuration::from_secs(180))
+                .send()
+                .await?;
+            let status = res.status().as_u16();
+            if status == 200 {
+                let v: Value = res.json().await?;
+                let msg = &v["choices"][0]["message"];
+                let mut pages = vec![];
+                for t in msg["executed_tools"].as_array().cloned().unwrap_or_default() {
+                    for r in t["search_results"]["results"].as_array().cloned().unwrap_or_default() {
+                        let url = r["url"].as_str().unwrap_or("").to_string();
+                        if !url.is_empty() {
+                            pages.push((
+                                r["title"].as_str().unwrap_or("").to_string(),
+                                url,
+                                r["content"].as_str().unwrap_or("").chars().take(1500).collect(),
+                            ));
+                        }
+                    }
+                }
+                return Ok(Reply { text: msg["content"].as_str().unwrap_or("").to_string(), pages });
+            }
+            let txt = res.text().await.unwrap_or_default();
+            let short: String = txt.chars().take(160).collect();
+            if status == 429 {
+                let daily = txt.contains("per day");
+                if daily {
+                    // Daily quota is gone – waiting won't help, move to the next model
+                    self.exhausted.lock().unwrap().insert(model.to_string());
+                    println!("  {model}: daily limit reached – switching model");
+                    return Err(anyhow!("{model} daily limit used up"));
+                }
+                if attempt < 2 {
+                    let wait = retry_after(&txt).min(90) + 2;
+                    println!("  {model}: per-minute limit – waiting {wait}s");
+                    tokio::time::sleep(StdDuration::from_secs(wait)).await;
+                    continue;
+                }
+            }
+            if status == 413 {
+                return Err(anyhow!("{model}: request too large for free tier"));
+            }
+            return Err(anyhow!("Groq {status} {short}"));
+        }
+        Err(anyhow!("Groq rate limited"))
+    }
+
+    /// Try each model in turn until one answers
+    async fn chat_any(&self, models: &[String], messages: Value, effort: &str, max_tokens: u32) -> Result<String> {
+        let mut last = anyhow!("no model available");
+        for m in models {
+            if self.is_exhausted(m) {
+                continue;
+            }
+            match self.chat(m, messages.clone(), model_extra(m, effort, max_tokens)).await {
+                Ok(r) if !r.text.trim().is_empty() => return Ok(r.text),
+                Ok(_) => last = anyhow!("{m} gave an empty reply"),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+async fn pause() {
+    tokio::time::sleep(StdDuration::from_millis(
+        env("PAUSE_MS").and_then(|v| v.parse().ok()).unwrap_or(2500),
+    ))
+    .await;
+}
+
+// ---------------- Sources ----------------
+
+fn looks_like_job_page(url: &str) -> bool {
+    let u = url.to_lowercase();
+    let job_sites = ["linkedin.com/jobs", "naukri.com", "indeed.", "foundit.", "instahyre.com", "glassdoor.", "hirist.", "iimjobs.", "cutshort.", "wellfound.", "greenhouse.io", "lever.co", "workday", "smartrecruiters", "ashbyhq"];
+    job_sites.iter().any(|s| u.contains(s)) || u.contains("/job") || u.contains("career")
+}
+
+fn push_job(out: &mut Vec<Job>, title: &str, company: &str, location: &str, url: &str, posted: &str, salary: &str, email: &str, summary: &str) {
+    let url = url.trim();
+    let title = title.trim();
+    if url.is_empty() || title.is_empty() || !url.starts_with("http") {
+        return;
+    }
+    let mut email = email.trim().to_string();
+    if !valid_email(&email) {
+        email = find_email(summary);
+    }
+    out.push(Job {
+        id: job_id(url),
+        source: source_from_url(url),
+        title: title.to_string(),
+        company: if company.trim().is_empty() { "Unknown".into() } else { company.trim().to_string() },
+        location: location.to_string(),
+        posted: posted.to_string(),
+        salary: salary.to_string(),
+        recruiter_email: email,
+        summary: summary.to_string(),
+        url: url.to_string(),
+        ..Default::default()
+    });
+}
+
+async fn groq_search(g: &Groq, query: &str) -> Result<Vec<Job>> {
+    let system = "You find real, currently open job postings using web search. Search once or twice, then answer. \
+Only include jobs you actually found in the search results, with the exact URL of the job posting. Never invent jobs, links or emails. \
+Your final answer must be ONLY this JSON, with no other text: {\"jobs\":[{\"title\":\"\",\"company\":\"\",\"location\":\"\",\"url\":\"\",\"posted\":\"YYYY-MM-DD or empty\",\
+\"salary\":\"if shown, else empty\",\"contact_email\":\"recruiter email only if it is written in the posting, else empty\",\
+\"summary\":\"required skills, tech stack, years of experience and domain (max 40 words)\"}]}";
+    let user = format!("Search the web and list up to 10 open job postings for: {query}");
+    let messages = json!([{"role":"system","content":system},{"role":"user","content":user}]);
+
+    let mut last = anyhow!("no search model available");
+    for model in &g.search_models {
+        if g.is_exhausted(model) {
+            continue;
+        }
+        let extra = if model.starts_with("openai/gpt-oss") {
+            json!({ "tools": [{ "type": "browser_search" }], "tool_choice": "required", "reasoning_effort": "low", "max_completion_tokens": 3000 })
+        } else {
+            json!({ "max_completion_tokens": 3000 })
+        };
+        let reply = match g.chat(model, messages.clone(), extra).await {
+            Ok(r) => r,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let mut out = vec![];
+        if let Some(v) = parse_json_loose(&reply.text) {
+            for j in v["jobs"].as_array().cloned().unwrap_or_default() {
+                let s = |k: &str| j[k].as_str().unwrap_or("").to_string();
+                push_job(&mut out, &s("title"), &s("company"), &s("location"), &s("url"), &s("posted"), &s("salary"), &s("contact_email"), &s("summary"));
+            }
+        }
+        // Model answered in plain text? Use the job pages its web search actually opened.
+        if out.is_empty() {
+            for (title, url, snippet) in &reply.pages {
+                if looks_like_job_page(url) {
+                    let title = title.split(" | ").next().unwrap_or(title);
+                    push_job(&mut out, title, "", "", url, "", "", "", snippet);
+                }
+            }
+            if !out.is_empty() {
+                println!("    (used {} pages from the search results)", out.len());
+            }
+        }
+        if out.is_empty() && reply.pages.is_empty() && parse_json_loose(&reply.text).is_none() {
+            let preview: String = reply.text.chars().take(150).collect();
+            last = anyhow!("no JSON in reply from {model}: {preview}");
+            continue;
+        }
+        println!("    via {model}");
+        return Ok(out);
+    }
+    Err(last)
+}
+
+async fn remotive(http: &reqwest::Client, p: &Profile) -> Vec<Job> {
+    let base = env("REMOTIVE_URL").unwrap_or_else(|| "https://remotive.com/api/remote-jobs".into());
+    let mut out = vec![];
+    for q in &p.remotive_searches {
+        let res = http
+            .get(&base)
+            .query(&[("search", q.as_str()), ("limit", "50")])
+            .timeout(StdDuration::from_secs(30))
+            .send()
+            .await;
+        let Ok(res) = res else { continue };
+        let Ok(v) = res.json::<Value>().await else { continue };
+        for j in v["jobs"].as_array().cloned().unwrap_or_default() {
+            let loc = j["candidate_required_location"].as_str().unwrap_or("").to_lowercase();
+            if !p.remote_allowed_locations.iter().any(|l| loc.contains(l.as_str())) {
+                continue;
+            }
+            let url = j["url"].as_str().unwrap_or("").to_string();
+            let desc = strip_html(j["description"].as_str().unwrap_or(""));
+            out.push(Job {
+                id: job_id(&url),
+                source: "Remotive".into(),
+                title: j["title"].as_str().unwrap_or("").to_string(),
+                company: j["company_name"].as_str().unwrap_or("").to_string(),
+                location: format!("Remote ({})", j["candidate_required_location"].as_str().unwrap_or("")),
+                posted: j["publication_date"].as_str().unwrap_or("").chars().take(10).collect(),
+                salary: j["salary"].as_str().unwrap_or("").to_string(),
+                recruiter_email: find_email(&desc),
+                summary: desc.chars().take(1500).collect(),
+                url,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// Drop links that are clearly dead (404/410, or the site doesn't exist). Bot-blocked pages (403/999) are kept.
+async fn link_alive(http: &reqwest::Client, url: &str) -> bool {
+    match http.get(url).timeout(StdDuration::from_secs(10)).send().await {
+        Ok(r) => !matches!(r.status().as_u16(), 404 | 410),
+        Err(e) => e.is_timeout(),
+    }
+}
+
+async fn ai_score(g: &Groq, p: &Profile, j: &mut Job) {
+    let prompt = format!(
+        "You are a recruiter. Score how well this job fits the candidate (0-100).\nCandidate: {}\nJob title: {}\nCompany: {}\nLocation: {}\nDetails: {}\n\
+Reply ONLY with JSON: {{\"score\": number, \"reason\": \"one short sentence\", \"missing\": [\"skill\", \"skill\"]}}",
+        p.summary, j.title, j.company, j.location, j.summary.chars().take(1500).collect::<String>()
+    );
+    match g.chat_any(&g.text_models, json!([{"role":"user","content":prompt}]), "low", 1500).await {
+        Ok(reply) => {
+            if let Some(v) = parse_json_loose(&reply) {
+                if let Some(s) = v["score"].as_f64() {
+                    j.score = (s.round() as i64).clamp(0, 100);
+                    j.reason = v["reason"].as_str().unwrap_or("").to_string();
+                    j.missing = v["missing"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(4).collect())
+                        .unwrap_or_default();
+                    j.ai = true;
+                }
+            }
+        }
+        Err(e) => println!("  AI score failed: {e}"),
+    }
+}
+
+async fn cover_letter(g: &Groq, p: &Profile, j: &mut Job) {
+    let prompt = format!(
+        "Write a short job application email for this candidate. Use only facts from the candidate profile; do not invent experience.\n\
+Candidate: {name}, {phone}, {email}\nProfile: {summary}\n\nJob: {title} at {company} ({location})\nJob details: {details}\n\n\
+Rules: 120-170 words, warm and professional, mention 2-3 skills that match the job, end with the candidate's name, phone and email.\n\
+Reply ONLY with JSON: {{\"subject\": \"email subject line\", \"letter\": \"the email body\"}}",
+        name = p.name,
+        phone = p.phone,
+        email = p.email,
+        summary = p.summary,
+        title = j.title,
+        company = j.company,
+        location = j.location,
+        details = j.summary.chars().take(1200).collect::<String>()
+    );
+    match g.chat_any(&g.text_models, json!([{"role":"user","content":prompt}]), "low", 2000).await {
+        Ok(reply) => {
+            if let Some(v) = parse_json_loose(&reply) {
+                let letter = v["letter"].as_str().unwrap_or("").trim().to_string();
+                if !letter.is_empty() {
+                    j.cover_subject = v["subject"].as_str().unwrap_or("").to_string();
+                    j.cover_letter = letter;
+                }
+            }
+        }
+        Err(e) => println!("  Cover letter failed: {e}"),
+    }
+}
+
+// ---------------- Main ----------------
+
+fn next_runs_ist() -> Vec<String> {
+    vec!["10:00 AM".into(), "1:00 PM".into(), "4:00 PM".into(), "8:00 PM".into()]
+}
+
+/// Which quarter of the search list to use: 10 AM → 0, 1 PM → 1, 4 PM → 2, 8 PM → 3
+fn current_slot() -> usize {
+    if let Some(s) = env("SLOT").and_then(|v| v.parse().ok()) {
+        return s;
+    }
+    let h = Utc::now().with_timezone(&Kolkata).hour();
+    match h {
+        0..=11 => 0,
+        12..=14 => 1,
+        15..=17 => 2,
+        _ => 3,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let profile_path = env("PROFILE_PATH").unwrap_or_else(|| "profile.json".into());
+    let out_path = env("OUT_PATH").unwrap_or_else(|| "site/jobs.json".into());
+    let p: Profile = serde_json::from_str(&std::fs::read_to_string(&profile_path)?)?;
+    let http = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (job-agent; personal job search)")
+        .build()?;
+
+    let now = Utc::now().with_timezone(&Kolkata);
+    let today = now.format("%Y-%m-%d").to_string();
+
+    // 1. Previous data from the live site (so history and statuses carry over between runs)
+    let mut db: Db = Db::default();
+    if let Some(pages) = env("PAGES_URL") {
+        let url = format!("{}/jobs.json", pages.trim_end_matches('/'));
+        match http.get(&url).timeout(StdDuration::from_secs(20)).send().await {
+            Ok(r) if r.status().is_success() => {
+                db = r.json().await.unwrap_or_default();
+                println!("Loaded previous data: {} jobs", db.jobs.len());
+            }
+            _ => println!("No previous data yet (first run)"),
+        }
+    }
+
+    // 2. Find jobs
+    let key = env("GROQ_API_KEY").or_else(|| env("LLM_API_KEY"));
+    let mut groq = key.map(|key| Groq {
+        http: http.clone(),
+        key,
+        base: env("GROQ_BASE").unwrap_or_else(|| "https://api.groq.com/openai/v1".into()),
+        search_models: vec![],
+        text_models: vec![],
+        exhausted: Mutex::new(HashSet::new()),
+    });
+    if let Some(g) = groq.as_mut() {
+        let models = g.available_models().await;
+        println!("Groq models available to your key: {}", models.join(", "));
+        let has = |m: &str| models.is_empty() || models.iter().any(|x| x == m);
+        // Web search: both gpt-oss models have browser_search and separate daily limits
+        g.search_models = match env("SEARCH_MODEL") {
+            Some(m) => vec![m],
+            None => ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "groq/compound", "groq/compound-mini"]
+                .iter()
+                .filter(|m| has(m))
+                .map(|m| m.to_string())
+                .collect(),
+        };
+        // Scoring and letters: use other models first so the search models keep their tokens
+        let mut text: Vec<String> = vec![];
+        if let Some(m) = env("SCORE_MODEL") {
+            text.push(m);
+        }
+        let mut qwen: Vec<String> = models.iter().filter(|m| m.starts_with("qwen/qwen3")).cloned().collect();
+        qwen.sort();
+        qwen.reverse();
+        text.extend(qwen);
+        for m in ["meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-20b", "openai/gpt-oss-120b"] {
+            if models.iter().any(|x| x == m) {
+                text.push(m.to_string());
+            }
+        }
+        if text.is_empty() {
+            text.push("openai/gpt-oss-20b".into());
+        }
+        text.dedup();
+        g.text_models = text;
+        println!("Search models: {}", g.search_models.join(" → "));
+        println!("Scoring/letter models: {}", g.text_models.join(" → "));
+    }
+
+    let mut found: Vec<Job> = vec![];
+    if let Some(g) = groq.as_ref().filter(|_| !p.searches.is_empty()) {
+        // Rotate through the search list: a few searches per run keeps inside the free daily tokens
+        let slot = current_slot();
+        let per_run = p.searches_per_run.max(1).min(p.searches.len().max(1));
+        let run_no = now.ordinal() as usize * 4 + slot;
+        let queries: Vec<&String> = (0..per_run)
+            .map(|i| &p.searches[(run_no * per_run + i) % p.searches.len()])
+            .collect();
+        println!("Slot {slot}: {} web searches", queries.len());
+        for q in queries {
+            match groq_search(g, q).await {
+                Ok(jobs) => {
+                    println!("  \"{q}\" → {} jobs", jobs.len());
+                    found.extend(jobs);
+                }
+                Err(e) => println!("  \"{q}\" failed: {e}"),
+            }
+            pause().await;
+        }
+    } else {
+        println!("GROQ_API_KEY missing – web search skipped");
+    }
+    let rem = remotive(&http, &p).await;
+    println!("Remotive: {} jobs", rem.len());
+    found.extend(rem);
+
+    // 3. New vs already known (by link, then by title + company)
+    let known_ids: HashMap<String, usize> = db.jobs.iter().enumerate().map(|(i, j)| (j.id.clone(), i)).collect();
+    let known_keys: HashMap<String, usize> = db
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| (format!("{}|{}", j.title.to_lowercase(), j.company.to_lowercase()), i))
+        .collect();
+    let mut fresh: Vec<Job> = vec![];
+    let mut seen_now: HashMap<String, ()> = HashMap::new();
+    let found_count = found.len();
+    for j in found {
+        let k = format!("{}|{}", j.title.to_lowercase(), j.company.to_lowercase());
+        if seen_now.contains_key(&j.id) || seen_now.contains_key(&k) {
+            continue;
+        }
+        seen_now.insert(j.id.clone(), ());
+        seen_now.insert(k.clone(), ());
+        if let Some(&i) = known_ids.get(&j.id).or_else(|| known_keys.get(&k)) {
+            db.jobs[i].last_seen = today.clone();
+        } else {
+            fresh.push(j);
+        }
+    }
+
+    // 4. Remove dead links among new jobs
+    let checks = futures_join(fresh.iter().map(|j| link_alive(&http, &j.url)).collect()).await;
+    let mut fresh: Vec<Job> = fresh.into_iter().zip(checks).filter(|(_, ok)| *ok).map(|(j, _)| j).collect();
+    println!("New jobs with working links: {}", fresh.len());
+
+    // 5. Score new jobs
+    for j in fresh.iter_mut() {
+        keyword_score(&p, j);
+        j.first_seen = today.clone();
+        j.last_seen = today.clone();
+    }
+    fresh.sort_by(|a, b| b.score.cmp(&a.score));
+    if let Some(g) = &groq {
+        for j in fresh.iter_mut().take(p.max_ai_scores_per_run) {
+            ai_score(g, &p, j).await;
+            pause().await;
+        }
+        fresh.sort_by(|a, b| b.score.cmp(&a.score));
+        // 6. Cover letters for the best new jobs
+        let mut letters = 0;
+        for j in fresh.iter_mut() {
+            if letters >= p.max_cover_letters_per_run || j.score < p.min_score_for_cover_letter {
+                break;
+            }
+            cover_letter(g, &p, j).await;
+            if !j.cover_letter.is_empty() {
+                letters += 1;
+            }
+            pause().await;
+        }
+        println!("Cover letters written: {letters}");
+    }
+
+    // 7. Merge, drop old jobs, save
+    let new_count = fresh.len();
+    db.jobs.extend(fresh);
+    let cutoff = (now - Duration::days(p.keep_days)).format("%Y-%m-%d").to_string();
+    db.jobs.retain(|j| j.first_seen.is_empty() || j.first_seen >= cutoff);
+    db.jobs.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(b.score.cmp(&a.score)));
+    db.runs.push(RunLog {
+        at: now.format("%Y-%m-%d %H:%M").to_string(),
+        found: found_count,
+        new: new_count,
+        total: db.jobs.len(),
+    });
+    let keep_runs = db.runs.len().saturating_sub(120);
+    db.runs.drain(0..keep_runs);
+    db.updated_at = now.to_rfc3339();
+    db.next_runs_ist = next_runs_ist();
+    db.ai_enabled = groq.is_some();
+
+    if let Some(dir) = std::path::Path::new(&out_path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&out_path, serde_json::to_string_pretty(&db)?)?;
+    println!("Saved {} jobs ({} new this run) to {}", db.jobs.len(), new_count, out_path);
+    Ok(())
+}
+
+/// Run link checks concurrently (10 at a time)
+async fn futures_join<F: std::future::Future<Output = bool>>(futs: Vec<F>) -> Vec<bool> {
+    let mut results = Vec::with_capacity(futs.len());
+    let mut iter = futs.into_iter().peekable();
+    while iter.peek().is_some() {
+        let batch: Vec<F> = iter.by_ref().take(10).collect();
+        results.extend(futures::future::join_all(batch).await);
+    }
+    results
+}
